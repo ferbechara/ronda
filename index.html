@@ -208,7 +208,12 @@ var qrcode=function(){var t=function(t,r){var e=t,n=g[r],o=null,i=0,a=null,u=[],
 </script>
 <script>
 {
-const VERSION='0.2';
+const VERSION='0.3';
+/* Cuentas de instructor (Firebase). Sin apiKey, Ronda funciona como antes, sin cuentas. */
+const FB_CONFIG={apiKey:'AIzaSyAKQnOS0y4CWVk3bsIln1R4EhuTm2sUTb0',authDomain:'ronda-a3e10.firebaseapp.com',databaseURL:'https://ronda-a3e10-default-rtdb.firebaseio.com',projectId:'ronda-a3e10',storageBucket:'ronda-a3e10.firebasestorage.app',messagingSenderId:'452534596157',appId:'1:452534596157:web:e6f2356f9f3b2b9501b054'};
+const CLOUD=!!FB_CONFIG.apiKey&&!window.claude?.use;
+const ACC={ready:!CLOUD,err:false,user:null,instr:false,admin:false};
+const emailKey=e=>String(e||'').trim().toLowerCase().split('.').join(',');
 const TYPES={quiz:'Opción múltiple',tf:'Verdadero o falso',order:'Ordenar pasos',scenario:'Escenario',slide:'Diapositiva'};
 const SHAPES=['▲','◆','●','■'];
 const QL={good:'Buena',mid:'Intermedia',bad:'Floja'};
@@ -238,7 +243,7 @@ function clean(g){
   const out={id:uid(),fmt:1,title:S1(g.title,120)||'Juego importado',desc:S1(g.desc,400),speed:g.speed!==false,explain:g.explain!==false,items:[],updated:Date.now()};
   for(const it of (Array.isArray(g.items)?g.items:[]).slice(0,80)){
     if(!TYPES[it?.type])continue;
-    const n=newItem(it.type);
+    const n=newItem(it.type);if(typeof it.id==='string'&&/^[\w-]{1,40}$/.test(it.id))n.id=it.id;
     n.time=[0,10,20,30,40,60,90,120].includes(+it.time)?+it.time:n.time;
     n.points=[0,500,1000,2000].includes(+it.points)?+it.points:1000;
     n.explain=S1(it.explain,600);
@@ -285,7 +290,7 @@ const EXAMPLES=[
 ];
 
 /* ---------- almacenamiento ---------- */
-const S={games:[],view:'lib',edit:null,sel:0,play:null,canEdit:true,mode:'local',loading:true,stale:false};
+const S={games:[],view:'lib',edit:null,sel:0,play:null,canEdit:!CLOUD,mode:CLOUD?'cloud':'local',loading:true,stale:false};
 const LK='ronda.games.v1';
 let db=null,userCap=null;
 function localLoad(){try{return JSON.parse(localStorage.getItem(LK)||'[]')}catch(e){return[]}}
@@ -297,17 +302,91 @@ function saveGame(g){
   if(i<0)S.games.push(clone(g));else S.games[i]=clone(g);
   if(S.mode==='local'){localSave();return Promise.resolve()}
   const data=clone(g);
-  chain=chain.then(()=>db.doc('games/'+g.id).set(data)).catch(e=>{
-    toast(e?.code==='quota_exceeded'?'Se llenó el espacio de juegos. Borrá alguno y probá de nuevo.':e?.code==='invalid_argument'?'No tenés permiso para guardar juegos acá.':'No se pudo guardar. Probá de nuevo en un rato.');
+  const pr=chain.then(()=>S.mode==='cloud'?APP.database().ref('juegos/'+ACC.user.uid+'/'+g.id).set(data):db.doc('games/'+g.id).set(data));
+  chain=pr.catch(()=>{});
+  return pr.catch(e=>{
+    const c=String(e?.code||e?.message||'');
+    toast(/permission/i.test(c)?'Tu cuenta no tiene permiso para guardar juegos.':c==='quota_exceeded'?'Se llenó el espacio de juegos. Borrá alguno y probá de nuevo.':c==='invalid_argument'?'No tenés permiso para guardar juegos acá.':'No se pudo guardar. Probá de nuevo en un rato.');
     throw e});
-  return chain;
 }
 function removeGame(id){
   S.games=S.games.filter(g=>g.id!==id);
   if(S.mode==='local'){localSave();return}
+  if(S.mode==='cloud'){APP.database().ref('juegos/'+ACC.user.uid+'/'+id).remove().catch(()=>toast('No se pudo borrar.'));return}
   db.doc('games/'+id).delete().catch(()=>toast('No se pudo borrar.'));
 }
+/* ---------- cuentas de instructor ---------- */
+let gOff=null;
+async function cloudConnect(){
+  try{await getApp()}catch(e){ACC.ready=true;ACC.err=true;S.loading=false;if(S.view==='lib')render();return}
+  APP.auth().onAuthStateChanged(async u=>{
+    if(gOff){gOff();gOff=null}
+    ACC.user=u;ACC.instr=false;ACC.admin=false;S.canEdit=false;S.games=[];S.stale=false;
+    if(u){
+      const d=APP.database(),k=emailKey(u.email);
+      try{ACC.instr=(await d.ref('instructores/'+k).once('value')).exists()}catch(e){}
+      try{await d.ref('instructores').once('value');ACC.admin=true}catch(e){}
+      if(ACC.admin&&!ACC.instr){try{await d.ref('instructores/'+k).set(true);ACC.instr=true}catch(e){}}
+      if(ACC.user!==u)return;
+      if(ACC.instr){
+        S.canEdit=true;S.loading=true;
+        const r=d.ref('juegos/'+u.uid),f=snap=>{const v=snap.val()||{};S.games=Object.keys(v).map(id=>{const c=clean(v[id]||{});c.id=id;c.updated=+v[id]?.updated||0;return c});S.loading=false;S.stale=false;if(S.view==='lib')render()};
+        r.on('value',f,()=>{S.loading=false;S.stale=true;if(S.view==='lib')render()});
+        gOff=()=>r.off('value',f);
+        setTimeout(offerLocal,600);
+      }
+    }
+    ACC.ready=true;if(!ACC.instr)S.loading=false;
+    if(S.view==='edit'&&!ACC.instr){S.view='lib';S.edit=null}
+    if(S.view==='lib'||S.view==='edit')render();
+  });
+}
+function login(){
+  if(!APP){toast('Conectando… probá de nuevo en un momento.');return}
+  const p=new firebase.auth.GoogleAuthProvider();p.setCustomParameters({prompt:'select_account'});
+  APP.auth().signInWithPopup(p).catch(e=>{const c=e?.code||'';
+    if(c==='auth/popup-closed-by-user'||c==='auth/cancelled-popup-request')return;
+    toast(c==='auth/popup-blocked'?'El navegador bloqueó la ventana para entrar. Permití las ventanas emergentes en esta página y probá de nuevo.':c==='auth/unauthorized-domain'?'Falta autorizar esta dirección en Firebase (Authentication › Configuración › Dominios autorizados).':c==='auth/operation-not-allowed'?'Falta activar el ingreso con Google en Firebase.':'No se pudo iniciar sesión. Probá de nuevo.')});
+}
+function logout(){flush();APP.auth().signOut().then(()=>toast('Saliste de tu cuenta'))}
+function offerLocal(){
+  const loc=localLoad().filter(g=>g&&Array.isArray(g.items)&&g.items.length);
+  if(!loc.length||!ACC.instr||$('#dlg').open)return;
+  dialog(`<h3>Juegos guardados en este navegador</h3><p>Hay ${loc.length} juego${loc.length===1?'':'s'} guardado${loc.length===1?'':'s'} en este navegador, de antes de tener cuenta. ¿Los pasamos a tu cuenta para abrirlos desde cualquier dispositivo?</p><div class="row"><button value="ok" class="pri">Pasarlos a mi cuenta</button><button value="no" class="ghost">Ahora no</button></div>`,()=>{
+    Promise.all(loc.map(g=>{const c=clean(g);if(typeof g.id==='string'&&/^[\w-]{1,40}$/.test(g.id))c.id=g.id;return saveGame(c)}))
+      .then(()=>{try{localStorage.removeItem(LK)}catch(e){}toast('Listo, ya están en tu cuenta')},()=>{});
+  });
+}
+function instrBox(){
+  dialog(`<h3>Instructores</h3><p class="small mute" style="margin:0">Solo las cuentas de Google de esta lista pueden crear y guardar juegos. Cada instructor ve únicamente los suyos.</p>
+  <div id="insList" class="list"><p class="mute small">Cargando…</p></div>
+  <label for="insIn" style="margin-bottom:0">Agregar un instructor (su correo de Google)</label><div class="row" style="flex-wrap:nowrap"><input id="insIn" type="email" autocomplete="off" placeholder="nombre@gmail.com"><button type="button" class="pri" data-a="insadd">Agregar</button></div>
+  <p id="insErr" class="small" style="color:var(--bad);margin:0"></p>
+  <div class="row"><button value="no">Listo</button></div>`);
+  loadInstr();
+}
+function loadInstr(){
+  const me=emailKey(ACC.user?.email);
+  APP.database().ref('instructores').once('value').then(snap=>{const el=$('#insList');if(!el)return;const ks=Object.keys(snap.val()||{}).sort();
+    el.innerHTML=ks.map(k=>`<div class="row" style="justify-content:space-between;flex-wrap:nowrap;border:1px solid var(--line);border-radius:10px;padding:4px 4px 4px 12px"><span style="overflow-wrap:anywhere">${esc(k.split(',').join('.'))}${k===me?' <span class="mute small">(vos)</span>':''}</span>${k===me?'':`<button type="button" class="sm ghost danger" data-a="insdel" data-k="${esc(k)}">Quitar</button>`}</div>`).join('')||'<p class="mute small">Todavía no hay instructores.</p>'})
+  .catch(()=>{const el=$('#insList');if(el)el.innerHTML='<p class="small" style="color:var(--bad)">No se pudo cargar la lista.</p>'});
+}
+function addInstr(){
+  const i=$('#insIn'),er=$('#insErr'),e=i.value.trim().toLowerCase();
+  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)||/[#$\[\]\/]/.test(e)){er.textContent='Escribí un correo válido.';return}
+  er.textContent='';
+  APP.database().ref('instructores/'+emailKey(e)).set(true).then(()=>{i.value='';loadInstr();toast('Instructor agregado')},()=>{er.textContent='No se pudo agregar. Revisá las reglas en Firebase.'});
+}
+function accLine(){
+  const lk='style="min-height:32px;padding:0 6px;text-decoration:underline"',P=t=>`<p class="small" style="margin:14px 0 0">${t}</p>`;
+  if(!CLOUD)return S.canEdit?P(`${liveReady()?'Modo en vivo conectado.':'El modo en vivo todavía no está conectado.'} <button class="sm ghost" data-a="livecfg" ${lk}>Conexión en vivo</button>`):'';
+  if(!ACC.ready)return P('Conectando…');
+  if(ACC.err)return P('No se pudo conectar con las cuentas. Revisá internet y recargá la página.');
+  if(!ACC.user)return P('¿Sos instructor? Entrá con tu cuenta de Google para crear y guardar tus juegos.');
+  return P(`Entraste como <b>${esc(ACC.user.email)}</b>. ${ACC.admin?`<button class="sm ghost" data-a="instr" ${lk}>Instructores</button>`:''}<button class="sm ghost" data-a="logout" ${lk}>Salir</button>`);
+}
 async function connect(){
+  if(CLOUD)return cloudConnect();
   S.games=localLoad();
   try{
     if(!window.claude?.use){S.loading=false;if(S.view==='lib')render();return}
@@ -357,25 +436,26 @@ function gameCard(g,ex){
   const n=g.items.length;
   return `<article class="card"><h3>${esc(g.title)}</h3><p class="mute small" style="margin:0">${esc(g.desc||'Sin descripción')}</p>
   <div class="types">${typeChips(g)}</div><p class="small mute" style="margin:0">${n} actividad${n===1?'':'es'}</p>
-  <div class="acts"><button class="pri sm" data-a="live" data-id="${esc(g.id)}">En vivo con celulares</button><button class="sm" data-a="play" data-id="${esc(g.id)}">Jugar solo</button><button class="sm" data-a="room" data-id="${esc(g.id)}">Sala sin celulares</button>
+  <div class="acts">${!CLOUD||ACC.instr?`<button class="pri sm" data-a="live" data-id="${esc(g.id)}">En vivo con celulares</button>`:''}<button class="sm" data-a="play" data-id="${esc(g.id)}">Jugar solo</button><button class="sm" data-a="room" data-id="${esc(g.id)}">Sala sin celulares</button>
   ${S.canEdit?(ex?`<button class="sm ghost" data-a="dup" data-id="${esc(g.id)}">Usar como base</button>`:`<button class="sm" data-a="edit" data-id="${esc(g.id)}">Editar</button><button class="sm ghost" data-a="dup" data-id="${esc(g.id)}">Duplicar</button><button class="sm ghost" data-a="copy" data-id="${esc(g.id)}">Copiar</button><button class="sm ghost danger" data-a="del" data-id="${esc(g.id)}">Borrar</button>`):''}</div></article>`;
 }
 function renderLib(){
   const gs=allGames();
-  const where=S.mode==='db'?'Tus juegos se guardan en esta página y los ve quien la abra.':'Por ahora se guardan solo en este navegador.';
+  const where=S.mode==='cloud'?'Se guardan en tu cuenta: los abrís desde cualquier navegador o dispositivo.':S.mode==='db'?'Tus juegos se guardan en esta página y los ve quien la abra.':'Por ahora se guardan solo en este navegador.';
   $('#app').innerHTML=`
   <header class="hero"><div class="wrap">
     <div><h1>Ronda</h1><p>Armá juegos para tus capacitaciones: preguntas con tiempo, pasos para ordenar y escenarios donde cada decisión tiene su reacción. Proyectalos y que cada participante responda desde su celular, sin crear ninguna cuenta.</p>
-    <div class="row">${S.canEdit?'<button class="pri" data-a="new">Crear un juego</button><button data-a="import">Importar</button>':''}<button data-a="joinbox">Unirme con un código</button></div>${S.canEdit?`<p class="small" style="margin:14px 0 0">${liveReady()?'Modo en vivo conectado.':'El modo en vivo todavía no está conectado.'} <button class="sm ghost" data-a="livecfg" style="min-height:32px;padding:0 6px;text-decoration:underline">Conexión en vivo</button></p>`:''}</div>
+    <div class="row">${CLOUD&&ACC.ready&&!ACC.err&&!ACC.user?'<button class="pri" data-a="login">Entrar como instructor</button>':''}${S.canEdit?'<button class="pri" data-a="new">Crear un juego</button><button data-a="import">Importar</button>':''}<button data-a="joinbox">Unirme con un código</button></div>${accLine()}</div>
     <div class="demo" aria-hidden="true"><div class="row" style="justify-content:space-between"><span class="small" style="color:#aab2bd">3 de 7 · Opción múltiple</span><b style="font-family:Space Grotesk">14</b></div>
       <div class="bar" style="margin-top:8px"><i style="width:64%"></i></div>
       <div class="q">¿Cuál de estas frases describe un comportamiento observable?</div>
       <div class="grid"><div class="t k0">▲ Sos desprolijo</div><div class="t k1">◆ Faltaban las cifras de octubre</div><div class="t k2">● No te importa el equipo</div><div class="t k3">■ Siempre llegás tarde</div></div></div>
   </div></header>
   <main class="wrap">
+    ${CLOUD&&!ACC.instr?(ACC.user?`<section class="sec"><h2>Tus juegos</h2><div class="empty">Tu cuenta (${esc(ACC.user.email)}) todavía no está habilitada como instructor. Pedile a quien administra Ronda que te agregue.</div></section>`:''):`
     <section class="sec"><h2>Tus juegos</h2><p class="mute" style="margin:0">${esc(where)}${S.stale?' No pudimos confirmar la última versión guardada; puede estar desactualizada.':''}</p>
     ${S.loading&&S.mode==='db'?'<div class="empty">Buscando tus juegos…</div>':gs.length?`<div class="cards">${gs.map(g=>gameCard(g,false)).join('')}</div>`:`<div class="empty">Todavía no hay juegos. ${S.canEdit?'Creá uno o usá un ejemplo como base.':''}</div>`}
-    </section>
+    </section>`}
     <section class="sec" style="padding-top:0"><h2>Ejemplos</h2><p class="mute" style="margin:0">Contenido de muestra para ver cómo funciona cada tipo de actividad.</p>
     <div class="cards">${EXAMPLES.map(g=>gameCard(g,true)).join('')}</div></section>
   </main>
@@ -666,6 +746,11 @@ function libAction(a,el){
     case'edit':openEditor(g);break;
     case'dup':{const n=clean(g);n.title=(EXAMPLES.includes(g)?'':'Copia de ')+g.title;saveGame(n).then(()=>toast('Listo, ya está en tus juegos'),()=>{});if(EXAMPLES.includes(g))openEditor(n);else render();break}
     case'copy':copyGame(g);break;
+    case'login':login();break;
+    case'logout':logout();break;
+    case'instr':instrBox();break;
+    case'insadd':addInstr();break;
+    case'insdel':APP.database().ref('instructores/'+el.dataset.k).remove().then(loadInstr,()=>toast('No se pudo quitar.'));break;
     case'del':confirmBox('¿Borrar «'+g.title+'»?','No se puede recuperar. Si querés guardarlo, primero usá «Copiar».','Borrar',()=>{removeGame(id);render();toast('Juego borrado')});break;
   }
 }
@@ -682,7 +767,7 @@ function dbHost(){
   return'';
 }
 const localTest=QS.get('net')==='local';
-const liveReady=()=>localTest||!!dbHost();
+const liveReady=()=>localTest||!!FB_CONFIG.apiKey||!!dbHost();
 function loadScript(src){return new Promise((ok,ko)=>{const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=()=>ko(new Error('script'));document.head.appendChild(s)})}
 let NET=null;
 function localNet(){
@@ -699,19 +784,27 @@ function localNet(){
     on:(p,cb)=>{const s={p,cb,j:undefined};subs.push(s);setTimeout(fire,0);return()=>{const i=subs.indexOf(s);if(i>=0)subs.splice(i,1)}},
     ts:()=>Date.now()};
 }
+let APP=null;
+async function getApp(){
+  if(APP)return APP;
+  if(!window.firebase?.initializeApp)await loadScript(FB_BASE+'firebase-app-compat.js');
+  if(!window.firebase.database)await loadScript(FB_BASE+'firebase-database-compat.js');
+  if(FB_CONFIG.apiKey&&!window.firebase.auth)await loadScript(FB_BASE+'firebase-auth-compat.js');
+  APP=firebase.apps.find(a=>a.name==='ronda')||firebase.initializeApp(FB_CONFIG.apiKey?FB_CONFIG:{databaseURL:'https://'+dbHost()},'ronda');
+  return APP;
+}
 async function getNet(){
   if(NET)return NET;
   if(localTest){NET=localNet();return NET}
-  const host=dbHost();if(!host)throw new Error('nocfg');
-  if(!window.firebase?.database){await loadScript(FB_BASE+'firebase-app-compat.js');await loadScript(FB_BASE+'firebase-database-compat.js')}
-  const app=firebase.apps.find(a=>a.name==='ronda')||firebase.initializeApp({databaseURL:'https://'+host},'ronda');
-  const d=app.database();
+  if(!FB_CONFIG.apiKey&&!dbHost())throw new Error('nocfg');
+  const d=(await getApp()).database();
   NET={set:(p,v)=>d.ref(p).set(v),update:(p,v)=>d.ref(p).update(v),remove:p=>d.ref(p).remove(),
     on:(p,cb)=>{const r=d.ref(p),f=s=>cb(s.val());r.on('value',f,()=>cb(null));return()=>r.off('value',f)},
     ts:()=>firebase.database.ServerValue.TIMESTAMP};
   return NET;
 }
 function liveErr(e){
+  if(/permission/i.test(String(e?.code||e?.message||'')))return'La base de datos rechazó el pedido. Revisá que hayas entrado como instructor y que las reglas de Firebase estén publicadas.';
   if(e?.message==='nocfg')return'Falta conectar Ronda con Firebase. Abrí «Conexión en vivo» para configurarlo.';
   if(e?.message==='script')return'No se pudo cargar la conexión en vivo. Revisá internet. Dentro de Claude esta función no anda: usá la versión publicada.';
   return'No se pudo conectar con la sesión en vivo. Probá de nuevo.';
@@ -755,13 +848,14 @@ function liveSetupBox(){
 let H=null;
 function hostOff(){if(!H)return;H.offs.forEach(f=>f());H.offs=[];if(H.anOff)H.anOff();clearInterval(H.tk)}
 async function hostStart(g){
+  if(CLOUD&&!ACC.instr){toast('Para lanzar una sesión en vivo, entrá como instructor.');return}
   if(!liveReady()){liveSetupBox();return}
   const game=clean(g);game.items=game.items.filter(it=>!problem(it));
   if(!game.items.length){toast('Este juego no tiene actividades completas todavía.');return}
   let net;try{net=await getNet()}catch(e){toast(liveErr(e));return}
   const code=genCode(),base='s/'+code;
   H={code,base,net,g:game,i:-1,ph:'lobby',pl:{},an:{},sc:{},start:null,left:0,seen:[],offs:[],anOff:null,tk:null};
-  try{await net.set(base,{meta:{g:game,v:VERSION,c:net.ts()},st:{ph:'lobby',i:-1}})}catch(e){toast(liveErr(e));H=null;return}
+  try{await net.set(base,{meta:{g:game,v:VERSION,c:net.ts(),h:ACC.user?.uid||null},st:{ph:'lobby',i:-1}})}catch(e){toast(liveErr(e));H=null;return}
   H.offs.push(net.on(base+'/pl',v=>{H.pl=v||{};if(H.ph==='lobby')renderHost();else updCount()}));
   H.offs.push(net.on(base+'/st/start',v=>{if(typeof v==='number')H.start=v}));
   S.view='host';render();
@@ -971,6 +1065,7 @@ document.addEventListener('change',e=>{
 });
 document.addEventListener('focusin',e=>{if(S.view==='edit'&&e.target.matches('input,textarea'))snap()});
 document.addEventListener('keydown',e=>{
+  if(e.target.id==='insIn'&&e.key==='Enter'){e.preventDefault();addInstr();return}
   if(S.view==='edit'&&(e.ctrlKey||e.metaKey)&&e.key==='z'&&!e.target.matches('input,textarea')){e.preventDefault();editAction('undo')}
   if(S.view==='play'&&S.play?.ph==='q'&&/^[1-4]$/.test(e.key)&&!e.target.matches('input')){const b=document.querySelector(`[data-a="ans"][data-k="${+e.key-1}"]`);if(b&&!b.disabled)b.click()}
 });
